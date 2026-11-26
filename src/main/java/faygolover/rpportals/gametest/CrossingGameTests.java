@@ -31,7 +31,8 @@ import java.util.UUID;
 
 /**
  * Переход через портал на сервере (02–03.11.2026): G2 — после переноса шаг клиента не считается «moved too quickly»;
- * Ж3 — везомая каталка с пассажиром идёт с везущим разом (и в другое измерение) и встаёт перед ним, кресло без
+ * Ж3 — везомая каталка с пассажиром идёт с везущим разом (и в другое измерение) и стоит перед ним, как стояла (строй, все
+ * сочетания — {@link FormationGameTests}), кресло без
  * везущего идёт с сидящим; Ж4 — несомое тело идёт с несущим (и несущий — с телом, если
  * плоскость первым пересекло оно). Порталы здесь — только пара плоскостей: вход смотрит на +Z, выход — в 12 блоках
  * по X лицом на −Z, перенос — сдвиг на +12 по X без поворота. Клиентское (прыжок у видящих) здесь не проверить.
@@ -54,7 +55,12 @@ public final class CrossingGameTests {
     }
 
     /** Игрок с настоящим соединением на EmbeddedChannel: пакеты к нему копятся в канале. */
-    private static ServerPlayer player(GameTestHelper h, double x, double z) {
+    static ServerPlayer player(GameTestHelper h, double x, double z) {
+        return player(h, x, z, 2);
+    }
+
+    /** То же на высоте {@code y} (относительно шаблона). */
+    static ServerPlayer player(GameTestHelper h, double x, double z, double y) {
         var server = h.getLevel().getServer();
         var profile = new com.mojang.authlib.GameProfile(UUID.randomUUID(), "rpp-test-" + (counter++));
         ServerPlayer p = new ServerPlayer(server, h.getLevel(), profile);
@@ -62,12 +68,12 @@ public final class CrossingGameTests {
         new EmbeddedChannel(conn);
         server.getPlayerList().placeNewPlayer(conn, p);
         p.setGameMode(GameType.SURVIVAL);
-        Vec3 pos = h.absoluteVec(new Vec3(x, 2, z));
+        Vec3 pos = h.absoluteVec(new Vec3(x, y, z));
         p.moveTo(pos.x, pos.y, pos.z, 0, 0);
         return p;
     }
 
-    private static void remove(GameTestHelper h, ServerPlayer... ps) {
+    static void remove(GameTestHelper h, ServerPlayer... ps) {
         for (ServerPlayer p : ps) {
             MedicalState s = Medical.state(p);
             if (s != null) s.reset(MedicalSettings.get());
@@ -144,6 +150,8 @@ public final class CrossingGameTests {
         c.interact(pusher, InteractionHand.MAIN_HAND);
         h.assertTrue(c.pusher() == pusher, "взялся за ручки");
         h.assertTrue(MedicineCompat.attached(c), "везомая каталка сама порталом не переносится");
+        // Каталка встаёт перед везущим на длине рук (тик) — с 26.11 строй переходит как стоит, без перестановки.
+        c.tick();
         PortalServer.cross(pusher, to, f, t, pusher.position(), 0f, 0f, !nether, 10);
         h.assertTrue(pusher.level() == to, "везущий прошёл");
         MedCartEntity now = MedCartEntity.pushedBy(pusher);

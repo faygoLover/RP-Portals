@@ -6,6 +6,7 @@ import net.minecraft.network.protocol.game.ClientboundMoveVehiclePacket;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
+import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.RelativeMovement;
 import net.minecraft.world.phys.Vec3;
@@ -26,10 +27,13 @@ import java.util.Set;
  * пакета) и шлёт телепорт туда же с относительными флагами — сдвиг для клиента нулевой, он ничего не двигает, но сервер принимает его
  * новые координаты. Если сервер не согласен (нет портала, далеко, закрыто) — возвращает игрока на своё место.
  * <p>
- * Вместе с игроком идут его попутчики (RP Medicine), всегда разом и в любое измерение: каталка или кресло, которое
- * он везёт, — с пассажиром, и тело, которое он тащит. Опора — везущий: каталка встаёт перед ним на длине рук. Если
- * плоскость первым пересекло тащимое тело, ведущим считается несущий. Кресло, которым правит сам сидящий, переходит
- * целиком: клиент сидящего переносит его сам, как игрока ({@code PortalNet.Cross#vehicle}).
+ * Вместе с игроком идут его попутчики (RP Medicine), всегда разом и в любое измерение. Транспорт (кресло, каталка,
+ * грузовая тележка) идёт строем ({@link PortalFormation}): везущий, транспорт и седоки — через портал как стояли,
+ * потом весь строй выдвигается из плоскости выхода и встаёт без стен; хватка, седоки и груз сохраняются. Переход
+ * строя запускает любой участник — клиент везущего, а если строй упёрся в плоскость и стоит, то сервер сам
+ * ({@code PortalBlockEntity}). Тело, которое тащат, идёт с несущим; если плоскость первым пересекло тело, ведущим
+ * считается несущий. Кресло, которым правит сам сидящий, — тот же строй из одного участника; клиент сидящего
+ * переносит его сам, как игрока ({@code PortalNet.Cross#vehicle}).
  */
 public final class PortalServer {
     private PortalServer() {}
@@ -59,18 +63,40 @@ public final class PortalServer {
             resync(sp);
             return;
         }
-        cross(sp, to, f, be.linkFrame, at, m.yaw(), m.pitch(), m.predicted(), be.cooldown);
+        int side = m.side() < 0 && "both".equals(be.sides) ? -1 : 1;
+        cross(sp, to, f, be.linkFrame, at, m.yaw(), m.pitch(), m.predicted(), side, m.arrived(), be.cooldown);
     }
 
     /**
-     * Перенести {@code sp} и его попутчиков: {@code sp} пересёк {@code f} в точке {@code at}, смотря {@code yaw}/{@code pitch}.
-     * Если {@code sp} сам правит креслом, {@code at} — место кресла, и переходит кресло с сидящими.
+     * Сервер сам заметил, что строй {@code driver} (везущий или сам правящий креслом) касается портала {@code be}
+     * рамкой и стоит так, а клиент его не перенёс (страховка, {@code PortalBlockEntity}) — перенести без предсказания.
      */
+    static void crossFromServer(ServerPlayer driver, PortalBlockEntity be, int side) {
+        ServerLevel to = driver.server.getLevel(be.linkDim);
+        if (to == null || !be.linked()) return;
+        Entity drive = selfDriven(driver);
+        Vec3 at = drive != null ? drive.position() : driver.position();
+        cross(driver, to, be.frame(), be.linkFrame, at, driver.getYRot(), driver.getXRot(), false, side, null, be.cooldown);
+    }
+
+    /** Переход в лицо портала, клиент не сообщил, куда встал сам. */
     public static void cross(ServerPlayer sp, ServerLevel to, PortalFrame f, PortalFrame t, Vec3 at, float yaw0, float pitch,
                              boolean predicted, int cooldown) {
+        cross(sp, to, f, t, at, yaw0, pitch, predicted, 1, null, cooldown);
+    }
+
+    /**
+     * Перенести {@code sp} и его попутчиков: {@code sp} пересёк {@code f} (или его строй коснулся её рамкой) в точке
+     * {@code at} со стороны {@code side} (+1 — лицо, −1 — обратная сторона), смотря {@code yaw}/{@code pitch}. Если
+     * {@code sp} сам правит креслом, {@code at} — место кресла, и переходит кресло с сидящими. {@code arrived} — куда
+     * клиент уже поставил себя сам (предсказание): от этой точки считается относительный сдвиг до места сервера;
+     * null — клиент встал туда же, куда ставит сервер.
+     */
+    public static void cross(ServerPlayer sp, ServerLevel to, PortalFrame f, PortalFrame t, Vec3 at, float yaw0, float pitch,
+                             boolean predicted, int side, @Nullable Vec3 arrived, int cooldown) {
         Entity drive = selfDriven(sp);
         if (drive != null) {
-            crossDriven(sp, drive, to, f, t, at, predicted, cooldown);
+            crossDriven(sp, drive, to, f, t, at, side, cooldown);
             return;
         }
         ServerLevel level = sp.serverLevel();
@@ -82,26 +108,47 @@ public final class PortalServer {
             ServerPlayer p = MedicineCompat.isCart(e) ? MedicineCompat.pusherOf(e) : null;
             if (p != null) carts.add(new CartHold(e, p, MedicineCompat.heldFromFront(e, p)));
         }
-        Vec3 dest = PortalFrame.mapPoint(f, t, at);
-        float yaw = yaw0 + PortalFrame.yawDelta(f, t);
-        if (to == level && predicted) arrivePredicted(sp, f, t, dest, yaw, pitch, cooldown);
+        float dYaw = PortalFrame.yawDelta(f, t);
+        float yaw = yaw0 + dYaw;
+        Vec3 dest;
+        List<Vec3> cartDest = new ArrayList<>();
+        if (carts.isEmpty()) {
+            dest = PortalFrame.mapPoint(f, t, at);
+        } else {
+            // Строй: везущий и транспорт с седоками — через портал как стояли, выдвинуть из плоскости выхода, без стен.
+            List<PortalFormation.Unit> units = new ArrayList<>();
+            units.add(new PortalFormation.Unit(sp, at));
+            for (CartHold h : carts) units.add(PortalFormation.Unit.of(h.cart));
+            PortalFormation.Placement pl = PortalFormation.place(to, f, t, side, units);
+            dest = pl.dest().get(0);
+            cartDest.addAll(pl.dest().subList(1, pl.dest().size()));
+        }
+        if (to == level && predicted) arrivePredicted(sp, f, t, reference(arrived, dest), dest, yaw, pitch, cooldown);
         else if (GmTeleport.teleport(sp, to, dest, yaw, pitch, false, cooldown) && to == level) settle(sp);
         if (to == level) jump(sp);
-        // Сначала игроки и тела, потом каталки — их место считается от уже перенесённого везущего.
+        // Сначала игроки и тела, потом транспорт (в другое измерение везущий должен быть уже там — взяться снова).
         for (Entity e : group) if (!MedicineCompat.isCart(e)) carry(e, level, to, f, t, cooldown);
-        for (CartHold h : carts) cartToPusher(h.cart, h.pusher, level, h.fromFront, cooldown);
+        for (int i = 0; i < carts.size(); i++) {
+            CartHold h = carts.get(i);
+            moveCart(h.cart, h.pusher, level, to, cartDest.get(i), h.cart.getYRot() + dYaw, dYaw, h.fromFront, cooldown);
+        }
     }
 
     private record CartHold(Entity cart, ServerPlayer pusher, boolean fromFront) {}
 
+    /** Точка, от которой считать относительный сдвиг клиенту: где он встал сам, если это рядом с местом сервера. */
+    private static Vec3 reference(@Nullable Vec3 arrived, Vec3 dest) {
+        return arrived != null && arrived.distanceToSqr(dest) < 64 ? arrived : dest;
+    }
+
     /**
-     * Клиент уже перенёс себя сам — сервер ставит игрока в {@code dest}. Сначала у себя, потом «телепорт» в ту же
-     * точку с относительными флагами: сервер считает сдвиг от текущего места — он нулевой, клиент не двигается.
-     * Если точка прибытия в ковре или плите — подъём на их верх: относительный сдвиг (0, подъём, 0) уходит и клиенту.
+     * Клиент уже перенёс себя сам (в {@code ref}) — сервер ставит игрока в {@code dest}. Сначала у себя в {@code ref},
+     * потом «телепорт» в {@code dest} с относительными флагами: сдвиг {@code dest − ref} клиент прибавит к себе (обычно
+     * он нулевой — клиент не двигается). Если точка прибытия в ковре или плите — подъём на их верх (высота — точно).
      */
-    static void arrivePredicted(ServerPlayer sp, PortalFrame f, PortalFrame t, Vec3 dest, float yaw, float pitch, int cooldown) {
+    static void arrivePredicted(ServerPlayer sp, PortalFrame f, PortalFrame t, Vec3 ref, Vec3 dest, float yaw, float pitch, int cooldown) {
         Vec3 safe = GmTeleport.safeSpot(sp, sp.serverLevel(), dest);
-        sp.moveTo(dest.x, dest.y, dest.z, yaw, pitch);
+        sp.moveTo(ref.x, ref.y, ref.z, yaw, pitch);
         sp.setDeltaMovement(PortalFrame.mapDir(f, t, sp.getDeltaMovement()));
         sp.connection.teleport(safe.x, safe.y, safe.z, yaw, pitch, RELATIVE_XZ);
         settle(sp);
@@ -178,61 +225,72 @@ public final class PortalServer {
     }
 
     /**
-     * Каталку — к уже перенесённому везущему: перед ним на длине рук, по его взгляду (спереди держит — лицом к нему),
-     * с пассажирами. В другое измерение: отпустить, снять пассажиров, перенести всех, усадить и взяться снова.
+     * Везомый транспорт — на его место в строю ({@code dest}, {@code yaw}), с седоками. В своём измерении — разом с
+     * седоками; в другое: отпустить, снять седоков, перенести всех, усадить и взяться снова той же хваткой
+     * ({@code fromFront}). Груз тележки едет с ней (копия в другом измерении — с теми же данными).
      */
-    static void cartToPusher(Entity cart, ServerPlayer pusher, ServerLevel from, boolean fromFront, int cooldown) {
+    static void moveCart(Entity cart, ServerPlayer pusher, ServerLevel from, ServerLevel to, Vec3 dest, float yaw, float dYaw,
+                         boolean fromFront, int cooldown) {
         if (cart.isRemoved() || cart.level() != from) return;
-        ServerLevel to = pusher.serverLevel();
-        float yaw = pusher.getYRot() + (fromFront ? 180f : 0f);
-        Vec3 safe = GmTeleport.safeSpot(cart, to, MedicineCompat.cartSpot(cart, pusher.position(), pusher.getYRot()));
         if (to == from) {
-            cart.teleportTo(to, safe.x, safe.y, safe.z, Set.of(), yaw, cart.getXRot());   // пассажиры — следом
+            cart.teleportTo(to, dest.x, dest.y, dest.z, Set.of(), yaw, cart.getXRot());   // пассажиры — следом
             cart.setDeltaMovement(Vec3.ZERO);
             cart.resetFallDistance();
+            turnRiders(cart, dYaw);
             arrived(cart, cooldown);
             return;
         }
         List<Entity> riders = new ArrayList<>(cart.getPassengers());
         MedicineCompat.release(cart);
-        Entity moved = moveWithRiders(cart, riders, to, safe, yaw, cooldown);
+        Entity moved = moveWithRiders(cart, riders, to, dest, yaw, dYaw, cooldown);
         if (moved != null) MedicineCompat.grab(moved, pusher, fromFront);
     }
 
     /**
-     * Кресло, которым правит сам сидящий {@code sp}, пересекло портал в точке {@code at}. В своём измерении клиент
-     * сидящего уже перенёс кресло сам ({@code predicted}) — сервер ставит туда же и сбрасывает свою точку отсчёта
-     * для проверки скорости транспорта; в другое — переносит кресло и сидящих и усаживает снова.
+     * Кресло, которым правит сам сидящий {@code sp}, пересекло портал (или коснулось его рамкой) в точке {@code at}:
+     * тот же строй из одного участника — через портал, выдвинуть из плоскости, без стен. В своём измерении клиент
+     * сидящего уже перенёс кресло сам — сервер ставит туда, куда считает сам, сбрасывает свою точку отсчёта для
+     * проверки скорости транспорта и сообщает место клиенту; в другое — переносит кресло и сидящих и усаживает снова.
      */
-    static void crossDriven(ServerPlayer sp, Entity cart, ServerLevel to, PortalFrame f, PortalFrame t, Vec3 at,
-                            boolean predicted, int cooldown) {
+    static void crossDriven(ServerPlayer sp, Entity cart, ServerLevel to, PortalFrame f, PortalFrame t, Vec3 at, int side,
+                            int cooldown) {
         ServerLevel level = sp.serverLevel();
-        float yaw = cart.getYRot() + PortalFrame.yawDelta(f, t);
-        Vec3 dest = PortalFrame.mapPoint(f, t, at);
-        Vec3 safe = GmTeleport.safeSpot(cart, to, dest);
+        float dYaw = PortalFrame.yawDelta(f, t);
+        float yaw = cart.getYRot() + dYaw;
+        Vec3 dest = PortalFormation.place(to, f, t, side, List.of(new PortalFormation.Unit(cart, at))).dest().get(0);
         if (to == level) {
-            cart.teleportTo(to, safe.x, safe.y, safe.z, Set.of(), yaw, cart.getXRot());
+            cart.teleportTo(to, dest.x, dest.y, dest.z, Set.of(), yaw, cart.getXRot());
             cart.setDeltaMovement(PortalFrame.mapDir(f, t, cart.getDeltaMovement()));
             cart.resetFallDistance();
             settleVehicle(sp, cart);
-            // Клиент сидящего кресло ведёт сам и пакеты сервера о нём не слушает — подъём из ковра или переход без
-            // предсказания довести до него явно.
+            // Клиент сидящего кресло ведёт сам и пакеты сервера о нём не слушает — подъём из ковра, выдвижение из
+            // плоскости или переход без предсказания довести до него явно.
             sp.connection.send(new ClientboundMoveVehiclePacket(cart));
             arrived(cart, cooldown);
             return;
         }
-        moveWithRiders(cart, new ArrayList<>(cart.getPassengers()), to, safe, yaw, cooldown);
+        moveWithRiders(cart, new ArrayList<>(cart.getPassengers()), to, dest, yaw, dYaw, cooldown);
     }
 
-    /** В другое измерение: снять пассажиров, перенести их и каталку в {@code pos}, усадить снова. */
+    /** Седокам в своём измерении — тот же поворот, что и транспорту (место им ставит сам транспорт). */
+    private static void turnRiders(Entity cart, float dYaw) {
+        if (Math.abs(Mth.wrapDegrees(dYaw)) < 1e-3) return;
+        for (Entity r : cart.getIndirectPassengers()) {
+            if (r instanceof ServerPlayer rp)
+                rp.connection.teleport(rp.getX(), rp.getY(), rp.getZ(), rp.getYRot() + dYaw, rp.getXRot(), RELATIVE);
+            else r.setYRot(r.getYRot() + dYaw);
+        }
+    }
+
+    /** В другое измерение: снять пассажиров, перенести их и каталку в {@code pos}, усадить снова (взгляд седоков — с поворотом {@code dYaw}). */
     @Nullable
-    private static Entity moveWithRiders(Entity cart, List<Entity> riders, ServerLevel to, Vec3 pos, float yaw, int cooldown) {
+    private static Entity moveWithRiders(Entity cart, List<Entity> riders, ServerLevel to, Vec3 pos, float yaw, float dYaw, int cooldown) {
         for (Entity r : riders) MedicineCompat.unseat(r);
         List<Entity> movedRiders = new ArrayList<>();
         for (Entity r : riders) {
             Entity m = r instanceof ServerPlayer rp
-                    ? (GmTeleport.teleport(rp, to, pos, rp.getYRot(), rp.getXRot(), false, cooldown) ? rp : null)
-                    : transfer(r, to, pos, r.getYRot());
+                    ? (GmTeleport.teleport(rp, to, pos, rp.getYRot() + dYaw, rp.getXRot(), false, cooldown) ? rp : null)
+                    : transfer(r, to, pos, r.getYRot() + dYaw);
             if (m != null) movedRiders.add(m);
         }
         Entity moved = transfer(cart, to, pos, yaw);

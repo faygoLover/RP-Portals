@@ -19,7 +19,7 @@
 ## Команды
 ```
 gradlew.bat build                                        # jar в build/libs
-python ../_family/family.py verify --tests "RP Portals"   # компиляция, связи, игровые тесты (6)
+python ../_family/family.py verify --tests "RP Portals"   # компиляция, связи, игровые тесты (50)
 ```
 JDK 17: `JAVA_HOME="C:/Program Files/Eclipse Adoptium/jdk-17.0.14.7-hotspot"`. Игровые тесты — один прогон в конце задачи.
 

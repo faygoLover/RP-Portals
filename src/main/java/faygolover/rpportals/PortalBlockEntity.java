@@ -136,6 +136,39 @@ public class PortalBlockEntity extends BlockEntity implements GmConfigurable {
             PortalPhotoServer.maybeAsk(level, name, worldPosition, frame().origin());
         }
         if ("all".equals(who) && linked()) moveEntities(level);
+        if (linked() && MedicineCompat.loaded()) moveTransport(level);
+    }
+
+    /** Сколько тиков подряд строй с транспортом касается плоскости рамкой, не переходя (по UUID транспорта). */
+    private final Map<UUID, Integer> touching = new HashMap<>();
+    /** Через сколько тиков касания переносит сам сервер: клиент везущего успевает раньше, это страховка. */
+    private static final int TOUCH_HOLD = 20;
+
+    /**
+     * Транспорт RP Medicine, который везут или которым правит сидящий, — переход строем ({@link PortalFormation}).
+     * Запускает его клиент везущего; если же строй стоит, касаясь плоскости рамкой (упёрся в стену с порталом), а
+     * клиент так и не перенёс — через {@link #TOUCH_HOLD} тиков переносит сервер, тем же расчётом.
+     */
+    private void moveTransport(ServerLevel level) {
+        PortalFrame f = frame();
+        boolean both = "both".equals(sides);
+        Map<UUID, Integer> next = new HashMap<>();
+        for (Entity c : level.getEntities((Entity) null, planeBox(f).inflate(2.5), MedicineCompat::isCart)) {
+            ServerPlayer driver = MedicineCompat.pusherOf(c);
+            if (driver == null && c.getControllingPassenger() instanceof ServerPlayer sp) driver = sp;
+            if (driver == null || GmTeleport.onCooldown(c) || GmTeleport.onCooldown(driver)) continue;
+            List<Entity> all = new ArrayList<>();
+            all.add(c);
+            c.getIndirectPassengers().forEach(all::add);
+            if (!driver.isPassenger()) all.add(driver);
+            int side = PortalFormation.touching(f, both, all);
+            if (side == 0) continue;
+            int n = touching.getOrDefault(c.getUUID(), 0) + 1;
+            if (n < TOUCH_HOLD) next.put(c.getUUID(), n);
+            else PortalServer.crossFromServer(driver, this, side);
+        }
+        touching.clear();
+        touching.putAll(next);
     }
 
     /** Сущности (не игроки) пересекли плоскость — перенести. Везомая каталка и несомое тело идут только с ведущим. */
@@ -167,13 +200,7 @@ public class PortalBlockEntity extends BlockEntity implements GmConfigurable {
 
     /** Отрезок {@code before → now} пересёк плоскость в нужную сторону внутри прямоугольника. */
     public boolean crossed(PortalFrame f, Vec3 before, Vec3 now) {
-        Vec3 a = f.toLocal(before), b = f.toLocal(now);
-        boolean front = a.z > 0 && b.z <= 0;
-        boolean back = "both".equals(sides) && a.z < 0 && b.z >= 0;
-        if (!front && !back) return false;
-        double t = a.z / (a.z - b.z);
-        Vec3 hit = a.add(b.subtract(a).scale(t));
-        return f.inside(hit, 0.05);
+        return PortalFormation.crossed(f, "both".equals(sides), before, now) != 0;
     }
 
     public static AABB planeBox(PortalFrame f) {

@@ -24,6 +24,11 @@ public final class MedicineCompat {
 
     private static final boolean LOADED = ModList.get().isLoaded("rpmedicine");
 
+    /** RP Medicine стоит. */
+    public static boolean loaded() {
+        return LOADED;
+    }
+
     /** Тело и каталка игрока (сервер). */
     public static List<Entity> companions(ServerPlayer sp) {
         return LOADED ? Impl.companions(sp) : List.of();

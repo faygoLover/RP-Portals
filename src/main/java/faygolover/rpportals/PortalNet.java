@@ -18,7 +18,7 @@ import java.util.function.Supplier;
 public final class PortalNet {
     private PortalNet() {}
 
-    private static final String VERSION = "5";
+    private static final String VERSION = "6";
     public static final SimpleChannel CHANNEL = NetworkRegistry.newSimpleChannel(new ResourceLocation(RpPortals.MODID, "main"),
             () -> VERSION, VERSION::equals, VERSION::equals);
 
@@ -38,22 +38,41 @@ public final class PortalNet {
      * пересечения, до переноса (по его клиенту). {@code predicted} —
      * клиент уже перенёс себя сам (то же измерение): сервер лишь подтверждает, не дёргая камеру. {@code vehicle} —
      * плоскость пересекло кресло, которым игрок правит сам: {@code before} — место кресла, клиент перенёс его.
+     * {@code side} — с какой стороны вошли (+1 лицо, −1 обратная). {@code arrived} — куда клиент поставил себя сам
+     * (при {@code predicted}; иначе null): сервер доводит его до своего места относительным сдвигом.
      */
-    public record Cross(BlockPos pos, Vec3 before, float yaw, float pitch, boolean predicted, boolean vehicle) {
+    public record Cross(BlockPos pos, Vec3 before, float yaw, float pitch, boolean predicted, boolean vehicle, int side,
+                        @org.jetbrains.annotations.Nullable Vec3 arrived) {
         static void encode(Cross m, FriendlyByteBuf b) {
             b.writeBlockPos(m.pos);
-            b.writeDouble(m.before.x);
-            b.writeDouble(m.before.y);
-            b.writeDouble(m.before.z);
+            writeVec(b, m.before);
             b.writeFloat(m.yaw);
             b.writeFloat(m.pitch);
             b.writeBoolean(m.predicted);
             b.writeBoolean(m.vehicle);
+            b.writeByte(m.side < 0 ? -1 : 1);
+            b.writeBoolean(m.arrived != null);
+            if (m.arrived != null) writeVec(b, m.arrived);
         }
 
         static Cross decode(FriendlyByteBuf b) {
-            return new Cross(b.readBlockPos(), new Vec3(b.readDouble(), b.readDouble(), b.readDouble()), b.readFloat(), b.readFloat(), b.readBoolean(),
-                    b.readBoolean());
+            BlockPos pos = b.readBlockPos();
+            Vec3 before = readVec(b);
+            float yaw = b.readFloat(), pitch = b.readFloat();
+            boolean predicted = b.readBoolean(), vehicle = b.readBoolean();
+            int side = b.readByte() < 0 ? -1 : 1;
+            Vec3 arrived = b.readBoolean() ? readVec(b) : null;
+            return new Cross(pos, before, yaw, pitch, predicted, vehicle, side, arrived);
+        }
+
+        private static void writeVec(FriendlyByteBuf b, Vec3 v) {
+            b.writeDouble(v.x);
+            b.writeDouble(v.y);
+            b.writeDouble(v.z);
+        }
+
+        private static Vec3 readVec(FriendlyByteBuf b) {
+            return new Vec3(b.readDouble(), b.readDouble(), b.readDouble());
         }
 
         static void handle(Cross m, Supplier<NetworkEvent.Context> ctx) {
